@@ -5,9 +5,10 @@ use crate::io::{
 use crate::model::*;
 use crate::sparql::*;
 use oxigraph::io::{RdfParser, RdfSerializer};
-use oxigraph::model::GraphNameRef;
-use oxigraph::sparql::QueryResults;
+use oxigraph::model::{GraphNameRef, Term, Triple};
+use oxigraph::sparql::{QueryResults, SparqlEvaluator};
 use oxigraph::store::{self, LoaderError, SerializerError, StorageError, Store};
+use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyRuntimeError, PySyntaxError, PyValueError};
 use pyo3::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -301,6 +302,150 @@ impl PyStore {
             .map_err(map_evaluation_error)?
             .0;
         query_results_to_python(py, results)
+    }
+
+    /// Execute an update and evaluate checks on its uncommitted candidate dataset.
+    ///
+    /// Each check is a pair of SPARQL query and expectation: None observes only,
+    /// "empty" or "nonempty" checks SELECT/CONSTRUCT/DESCRIBE results, and
+    /// "true" or "false" checks ASK results. All checks are evaluated and fully
+    /// consumed. If any expectation fails, discard the entire transaction.
+    /// Query, update, or expectation errors also discard it. No Python callback
+    /// runs while the transaction is open. SERVICE is disabled; use trusted
+    /// update/query text. Query results are detached before publication and
+    /// retain SELECT order, duplicates, variable names and unbound values.
+    ///
+    /// :param update: SPARQL update text.
+    /// :type update: str
+    /// :param checks: Ordered query/expectation pairs.
+    /// :type checks: list[tuple[str, str | None]]
+    /// :return: (accepted, results). ASK results are booleans, SELECT results are
+    ///     (variable names, list of rows), and graph results are lists of triples.
+    ///     Unbound SELECT values are None. Results describe the candidate even
+    ///     on rejection. An exception during commit or Python result allocation
+    ///     does not establish whether the transaction committed.
+    /// :rtype: tuple[bool, list[bool | tuple[list[str], list[list[NamedNode | BlankNode | Literal | Triple | None]]] | list[Triple]]]
+    /// :raises ValueError: invalid expectation or incompatible result type.
+    /// :raises SyntaxError: invalid SPARQL syntax.
+    /// :raises OSError: storage error.
+    ///
+    /// >>> store = Store()
+    /// >>> accepted, results = store.checked_update(
+    /// ...     'INSERT DATA { <urn:a> <urn:p> "x" }',
+    /// ...     [('ASK { <urn:a> <urn:p> "x" }', "false")],
+    /// ... )
+    /// >>> (accepted, results, len(store))
+    /// (False, [True], 0)
+    fn checked_update(
+        &self,
+        update: &str,
+        checks: Vec<(String, Option<String>)>,
+        py: Python<'_>,
+    ) -> PyResult<(bool, Vec<Py<PyAny>>)> {
+        enum Detached {
+            Ask(bool),
+            Select(Vec<String>, Vec<Vec<Option<Term>>>),
+            Graph(Vec<Triple>),
+        }
+
+        for (_, expectation) in &checks {
+            if !matches!(
+                expectation.as_deref(),
+                None | Some("empty" | "nonempty" | "true" | "false")
+            ) {
+                return Err(PyValueError::new_err("Unknown check expectation"));
+            }
+        }
+
+        let (accepted, results) = py.detach(|| -> PyResult<_> {
+            let mut transaction = self.inner.start_transaction().map_err(map_storage_error)?;
+            SparqlEvaluator::new()
+                .without_service_handler()
+                .parse_update(update)
+                .map_err(|e| PySyntaxError::new_err(e.to_string()))?
+                .on_transaction(&mut transaction)
+                .execute()
+                .map_err(map_update_evaluation_error)?;
+            let mut accepted = true;
+            let mut results = Vec::with_capacity(checks.len());
+            for (query, expectation) in &checks {
+                let result = match SparqlEvaluator::new()
+                    .without_service_handler()
+                    .parse_query(query)
+                    .map_err(|e| PySyntaxError::new_err(e.to_string()))?
+                    .on_transaction(&transaction)
+                    .execute()
+                    .map_err(map_evaluation_error)?
+                {
+                    QueryResults::Boolean(value) => Detached::Ask(value),
+                    QueryResults::Solutions(solutions) => {
+                        let variables: Vec<String> = solutions
+                            .variables()
+                            .iter()
+                            .map(|v| v.as_str().to_owned())
+                            .collect();
+                        let mut rows = Vec::new();
+                        for solution in solutions {
+                            let solution = solution.map_err(map_evaluation_error)?;
+                            rows.push(
+                                variables
+                                    .iter()
+                                    .map(|v| solution.get(v.as_str()).cloned())
+                                    .collect(),
+                            );
+                        }
+                        Detached::Select(variables, rows)
+                    }
+                    QueryResults::Graph(triples) => Detached::Graph(
+                        triples
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(map_evaluation_error)?,
+                    ),
+                };
+                let satisfied = match (expectation.as_deref(), &result) {
+                    (None, _) => true,
+                    (Some("true"), Detached::Ask(value)) => *value,
+                    (Some("false"), Detached::Ask(value)) => !value,
+                    (Some("empty"), Detached::Select(_, rows)) => rows.is_empty(),
+                    (Some("nonempty"), Detached::Select(_, rows)) => !rows.is_empty(),
+                    (Some("empty"), Detached::Graph(rows)) => rows.is_empty(),
+                    (Some("nonempty"), Detached::Graph(rows)) => !rows.is_empty(),
+                    _ => {
+                        return Err(PyValueError::new_err(
+                            "Check expectation incompatible with query result type",
+                        ));
+                    }
+                };
+                accepted &= satisfied;
+                results.push(result);
+            }
+            if accepted {
+                transaction.commit().map_err(map_storage_error)?;
+            } else {
+                drop(transaction);
+            }
+            Ok((accepted, results))
+        })?;
+
+        let results = results
+            .into_iter()
+            .map(|result| match result {
+                Detached::Ask(value) => value.into_py_any(py),
+                Detached::Select(variables, rows) => (
+                    variables,
+                    rows.into_iter()
+                        .map(|row| row.into_iter().map(|v| v.map(PyTerm::from)).collect::<Vec<_>>())
+                        .collect::<Vec<_>>(),
+                )
+                    .into_py_any(py),
+                Detached::Graph(triples) => triples
+                    .into_iter()
+                    .map(PyTriple::from)
+                    .collect::<Vec<_>>()
+                    .into_py_any(py),
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok((accepted, results))
     }
 
     /// Executes a `SPARQL 1.1 update <https://www.w3.org/TR/sparql11-update/>`_.

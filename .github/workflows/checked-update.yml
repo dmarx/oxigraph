@@ -1,0 +1,39 @@
+name: Python checked update
+on:
+  pull_request:
+    branches: [release/0.5.14]
+    paths:
+      - python/src/store.rs
+      - python/tests/test_checked_update.py
+      - .github/workflows/checked-update.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checked-update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pip install 'maturin>=1,<2'
+      - name: Build pinned native Python wheel
+        env:
+          CARGO_BUILD_JOBS: '4'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: maturin build --manifest-path python/Cargo.toml --interpreter python --out wheels --locked --features abi3
+      - run: pip install wheels/*.whl
+      - name: Test native candidate checks
+        run: python -m unittest discover -s python/tests -p test_checked_update.py -v
+      - name: Existing store tests
+        run: python -m unittest discover -s python/tests -p test_store.py -v
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checked-update-wheel
+          path: wheels/*.whl
