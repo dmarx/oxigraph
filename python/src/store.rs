@@ -5,8 +5,10 @@ use crate::io::{
 use crate::model::*;
 use crate::sparql::*;
 use oxigraph::io::{RdfParser, RdfSerializer};
-use oxigraph::model::GraphName;
-use oxigraph::sparql::QueryResults;
+use oxigraph::model::{GraphName, Triple};
+use oxigraph::sparql::{
+    Query, QueryResults, QuerySolution, QuerySolutionIter, QueryTripleIter, Variable,
+};
 use oxigraph::store::{self, LoaderError, SerializerError, StorageError, Store};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -14,6 +16,103 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::File;
 use std::path::PathBuf;
+
+// Unlike the evaluator's iterators, these results own all their data and can
+// cross the Python detach boundary without borrowing a transaction.
+enum OwnedCheckResult {
+    Boolean(bool),
+    Solutions(Vec<Variable>, Vec<QuerySolution>),
+    Graph(Vec<Triple>),
+}
+
+impl OwnedCheckResult {
+    fn collect(results: QueryResults<'_>, remaining: &mut Option<usize>) -> PyResult<Self> {
+        Ok(match results {
+            QueryResults::Boolean(value) => Self::Boolean(value),
+            QueryResults::Solutions(solutions) => {
+                let variables = solutions.variables().to_vec();
+                Self::Solutions(variables, collect_check_rows(solutions, remaining)?)
+            }
+            QueryResults::Graph(triples) => Self::Graph(collect_check_rows(triples, remaining)?),
+        })
+    }
+
+    fn into_query_results(self) -> QueryResults<'static> {
+        match self {
+            Self::Boolean(value) => QueryResults::Boolean(value),
+            Self::Solutions(variables, rows) => QueryResults::Solutions(QuerySolutionIter::new(
+                variables.into(),
+                rows.into_iter().map(Ok),
+            )),
+            Self::Graph(triples) => {
+                QueryResults::Graph(QueryTripleIter::new(triples.into_iter().map(Ok)))
+            }
+        }
+    }
+}
+
+fn collect_check_rows<T>(
+    rows: impl Iterator<Item = Result<T, oxigraph::sparql::QueryEvaluationError>>,
+    remaining: &mut Option<usize>,
+) -> PyResult<Vec<T>> {
+    let mut results = Vec::new();
+    for row in rows {
+        let row = row.map_err(map_evaluation_error)?;
+        if let Some(remaining) = remaining {
+            *remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| PyValueError::new_err("Checked update result limit exceeded"))?;
+        }
+        results.push(row);
+    }
+    Ok(results)
+}
+
+enum CheckExpectation {
+    Observe,
+    Empty,
+    Nonempty,
+    True,
+    False,
+}
+
+impl CheckExpectation {
+    fn parse(value: Option<&str>) -> PyResult<Self> {
+        match value {
+            None => Ok(Self::Observe),
+            Some("empty") => Ok(Self::Empty),
+            Some("nonempty") => Ok(Self::Nonempty),
+            Some("true") => Ok(Self::True),
+            Some("false") => Ok(Self::False),
+            _ => Err(PyValueError::new_err("Unknown check expectation")),
+        }
+    }
+
+    fn validate(&self, query: &Query) -> PyResult<()> {
+        if matches!(self, Self::Observe)
+            || matches!(self, Self::True | Self::False) == matches!(query, Query::Ask(_))
+        {
+            Ok(())
+        } else {
+            Err(PyValueError::new_err(
+                "Check expectation incompatible with query result type",
+            ))
+        }
+    }
+
+    fn is_satisfied(&self, result: &OwnedCheckResult) -> bool {
+        match (self, result) {
+            (Self::Observe, _) => true,
+            (Self::True, OwnedCheckResult::Boolean(value)) => *value,
+            (Self::False, OwnedCheckResult::Boolean(value)) => !value,
+            (Self::Empty, OwnedCheckResult::Solutions(_, rows)) => rows.is_empty(),
+            (Self::Nonempty, OwnedCheckResult::Solutions(_, rows)) => !rows.is_empty(),
+            (Self::Empty, OwnedCheckResult::Graph(triples)) => triples.is_empty(),
+            (Self::Nonempty, OwnedCheckResult::Graph(triples)) => !triples.is_empty(),
+            _ => false,
+        }
+    }
+}
 
 /// RDF store.
 ///
@@ -355,6 +454,110 @@ impl PyStore {
             .map_err(map_evaluation_error)?
             .0;
         query_results_to_python(py, results)
+    }
+
+    /// Executes a SPARQL update and evaluates queries on the uncommitted candidate dataset.
+    ///
+    /// Each check is a pair of a SPARQL query and an expectation: :py:const:`None` observes only,
+    /// "empty" or "nonempty" checks SELECT/CONSTRUCT/DESCRIBE results, and
+    /// "true" or "false" checks ASK results. All checks are evaluated and fully consumed,
+    /// including after an expectation fails. The transaction is committed only if all
+    /// expectations hold; otherwise it is discarded.
+    ///
+    /// Results have the same types as :py:func:`Store.query`, but are fully buffered
+    /// and independent of the store. SELECT and graph results are consumable iterators.
+    /// The optional result limit counts SELECT solutions and graph triples across all
+    /// checks (not bytes or intermediate query results). Exceeding it discards the transaction.
+    ///
+    /// This operation inherits the store's repeatable-read isolation; it does not
+    /// enforce serializable constraints across concurrent writers. No Python custom
+    /// functions are called. Default HTTP SERVICE handling is disabled, but LOAD
+    /// may still perform network I/O. Only use trusted SPARQL text.
+    ///
+    /// :param update: SPARQL update text.
+    /// :type update: str
+    /// :param checks: Ordered query and expectation pairs.
+    /// :type checks: list[tuple[str, str or None]]
+    /// :param max_results: Maximum total number of buffered solutions and triples, or None for no limit.
+    /// :type max_results: int or None, optional
+    /// :return: A pair of the commit decision and the candidate query results, including on rejection.
+    /// :rtype: tuple[bool, list[QueryBoolean or QuerySolutions or QueryTriples]]
+    /// :raises ValueError: Invalid expectation, incompatible query type, or result limit exceeded.
+    /// :raises SyntaxError: Invalid SPARQL syntax.
+    /// :raises OSError: Storage error.
+    ///
+    /// An exception before commit discards the candidate. A commit error or an
+    /// exception constructing the Python return value does not establish whether
+    /// the transaction committed.
+    ///
+    /// >>> store = Store()
+    /// >>> accepted, results = store.checked_update(
+    /// ...     'INSERT DATA { <urn:a> <urn:p> "x" }',
+    /// ...     [('ASK { <urn:a> <urn:p> "x" }', "false")],
+    /// ... )
+    /// >>> (accepted, bool(results[0]), len(store))
+    /// (False, True, 0)
+    #[pyo3(signature = (update, checks, *, max_results = None))]
+    fn checked_update(
+        &self,
+        update: &str,
+        checks: Vec<(String, Option<String>)>,
+        max_results: Option<usize>,
+        py: Python<'_>,
+    ) -> PyResult<(bool, Vec<Py<PyAny>>)> {
+        let (accepted, results) = py.detach(|| -> PyResult<_> {
+            let evaluator = sparql_evaluator_from_python(None, None, None, None)?;
+            #[cfg(not(target_family = "wasm"))]
+            let evaluator = evaluator.without_default_http_service_handler();
+
+            let update = evaluator
+                .clone()
+                .parse_update(update)
+                .map_err(map_sparql_syntax_error)?;
+            let checks = checks
+                .into_iter()
+                .map(|(query, expectation)| {
+                    let expectation = CheckExpectation::parse(expectation.as_deref())?;
+                    let query: Query = query.parse().map_err(map_sparql_syntax_error)?;
+                    expectation.validate(&query)?;
+                    Ok((evaluator.clone().for_query(query), expectation))
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+
+            let mut transaction = self.inner.start_transaction().map_err(map_storage_error)?;
+            update
+                .on_transaction(&mut transaction)
+                .execute()
+                .map_err(map_update_evaluation_error)?;
+            let mut accepted = true;
+            let mut remaining = max_results;
+            let mut results = Vec::with_capacity(checks.len());
+            for (query, expectation) in checks {
+                let result = OwnedCheckResult::collect(
+                    query
+                        .on_transaction(&transaction)
+                        .execute()
+                        .map_err(map_evaluation_error)?,
+                    &mut remaining,
+                )?;
+                accepted &= expectation.is_satisfied(&result);
+                results.push(result);
+            }
+            if accepted {
+                transaction.commit().map_err(map_storage_error)?;
+            } else {
+                drop(transaction);
+            }
+            Ok((accepted, results))
+        })?;
+
+        let results = results
+            .into_iter()
+            .map(|result| {
+                query_results_to_python(py, result.into_query_results()).map(Bound::unbind)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok((accepted, results))
     }
 
     /// Executes a `SPARQL 1.1 update <https://www.w3.org/TR/sparql11-update/>`_.
